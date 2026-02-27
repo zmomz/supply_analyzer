@@ -1,4 +1,5 @@
 from typing import Any
+from urllib.parse import quote
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -206,7 +207,11 @@ def build_product_url(row: pd.Series) -> str:
     if 'aliexpress' in source:
         return f"https://www.aliexpress.com/item/{pid}.html"
     if '1688' in source:
-        return f"https://detail.1688.com/offer/{pid}.html"
+        # Real 1688 offer IDs are ~12 digits; scraped IDs (15-16 digits) aren't valid
+        if len(pid) <= 13:
+            return f"https://detail.1688.com/offer/{pid}.html"
+        # Fallback: search 1688 by product title
+        return f"https://s.1688.com/selloffer/offer_search.htm?keywords={quote(title[:80])}"
     if 'alibaba' in source:
         # Alibaba requires a slug before _ID.html
         slug = re.sub(r'[^a-zA-Z0-9]+', '-', title).strip('-')[:80]
