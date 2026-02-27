@@ -5,6 +5,7 @@ import numpy as np
 import json
 import re
 import plotly.express as px
+import plotly.graph_objects as go
 from collections import Counter
 
 # ------------------------------
@@ -177,6 +178,45 @@ def normalize_minmax(series: pd.Series) -> pd.Series:
     return (s - s.min()) / range_val
 
 
+def compute_total_cost(row: pd.Series, quantity: float) -> float:
+    """Compute total cost for a given order quantity using tiered pricing."""
+    tiers = row['quantity_prices_list']
+    if tiers:
+        # Find the tier that matches the quantity
+        for tier in reversed(tiers):
+            q_min = tier.get('quantityMin', 0)
+            try:
+                q_min = float(q_min) if q_min else 0
+            except (ValueError, TypeError):
+                q_min = 0
+            nums = re.findall(r'[\d.]+', str(tier.get('price', '')).replace(',', ''))
+            if nums and quantity >= q_min:
+                return quantity * float(nums[0])
+    # Fallback to best_unit_price
+    return quantity * row['best_unit_price']
+
+
+def detect_price_outliers(df: pd.DataFrame) -> pd.Series:
+    """Flag products with prices outside 1.5x IQR per category. Returns 'low'/'high'/''."""
+    results = pd.Series('', index=df.index)
+    for _, group in df.groupby('product_category'):
+        prices = group['best_unit_price']
+        if len(prices) < 4:
+            continue
+        q1 = prices.quantile(0.25)
+        q3 = prices.quantile(0.75)
+        iqr = q3 - q1
+        if iqr == 0:
+            continue
+        low_bound = q1 - 1.5 * iqr
+        high_bound = q3 + 1.5 * iqr
+        results.loc[group.index] = np.where(
+            prices < low_bound, 'low',
+            np.where(prices > high_bound, 'high', '')
+        )
+    return results
+
+
 # ------------------------------
 # Load and clean data
 # ------------------------------
@@ -268,6 +308,9 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         medians = df.groupby('product_category')[col].transform('median')
         df[col] = df[col].fillna(medians).fillna(1.0)
 
+    # Price outlier detection per category
+    df['price_outlier'] = detect_price_outliers(df)
+
     # Supplier reliability (computed per supplier, merged back)
     max_orders = max(df['order_count_num'].max(), 1)
     max_trans = max(df['transactions_value'].max(), 1)
@@ -319,11 +362,34 @@ def main():
 
     df = process_files(uploaded_files)
 
+    # Initialize shortlist in session state
+    if 'shortlist' not in st.session_state:
+        st.session_state.shortlist = set()
+
+    # --------------------------
+    # KPI Dashboard
+    # --------------------------
     st.success(f"Loaded {len(df)} products from {len(uploaded_files)} file(s).")
+    kpi1, kpi2, kpi3, kpi4, kpi5 = st.columns(5)
+    with kpi1:
+        st.metric("Total Products", len(df))
+    with kpi2:
+        st.metric("Suppliers", df['Supplier name'].nunique())
+    with kpi3:
+        st.metric("Categories", df['product_category'].nunique())
+    with kpi4:
+        avg_match = df['match_score'].mean()
+        st.metric("Avg Match", f"{avg_match:.0%}")
+    with kpi5:
+        n_outliers = (df['price_outlier'] != '').sum()
+        st.metric("Price Outliers", n_outliers)
 
     # --------------------------
     # Sidebar filters
     # --------------------------
+    # Text search
+    search_query = st.sidebar.text_input("Search product titles", "")
+
     # Price filter
     min_price_global = float(df['price_min'].min())
     max_price_global = float(df['price_max'].max())
@@ -376,6 +442,10 @@ def main():
 
     # Apply filters (keep rows with missing data — never silently drop them)
     filtered_df = df.copy()
+    if search_query:
+        filtered_df = filtered_df[
+            filtered_df['Product title'].str.contains(search_query, case=False, na=False)
+        ]
     if price_range:
         has_price = filtered_df['price_min'].notna() & filtered_df['price_max'].notna()
         in_range = (
@@ -414,21 +484,33 @@ def main():
     # --------------------------
     # Tabs for different analyses
     # --------------------------
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
         "Data Overview", "Supplier Analysis", "Product Analysis",
-        "Price Analysis", "Recommendations", "Compare Products"
+        "Price Analysis", "Recommendations", "Compare Products",
+        "Shortlist", "Cost Calculator"
     ])
 
     # ---- Tab 1: Data Overview ----
     with tab1:
         st.subheader("Filtered Products")
         display_cols = [
-            'Product title', 'Supplier name', 'Price', 'MOQ', 'Country', 'City',
-            'Data source', 'marketplace_type', 'Order count', 'Transactions',
-            'match_score', 'all_matched', 'product_category'
+            'Product title', 'Supplier name', 'Price', 'best_unit_price', 'MOQ',
+            'Country', 'City', 'Data source', 'marketplace_type', 'Order count',
+            'Transactions', 'match_score', 'all_matched', 'price_outlier',
+            'product_category'
         ]
         display_cols = [col for col in display_cols if col in filtered_df.columns]
         st.dataframe(filtered_df[display_cols], use_container_width=True)
+
+        # Show price outliers
+        outlier_df = filtered_df[filtered_df['price_outlier'] != '']
+        if not outlier_df.empty:
+            st.subheader("Price Outliers")
+            st.caption("Products with prices significantly outside the norm for their category (IQR method).")
+            for _, row in outlier_df.iterrows():
+                tag = "Suspiciously LOW" if row['price_outlier'] == 'low' else "Unusually HIGH"
+                st.warning(f"**{tag}:** {row['Product title']} — ${row['best_unit_price']:.2f} "
+                           f"({row['product_category']}, supplier: {row['Supplier name']})")
 
         # Cross-category summary
         if not filtered_df.empty:
@@ -696,11 +778,38 @@ def main():
                             with st.expander("Full rationale"):
                                 st.json(row['rationale_dict'])
 
-                    # Allow user to add a note
-                    note_key = f"note_{row['Product id']}"
-                    note = st.text_area("Add a note (optional)", key=note_key)
-                    if note:
-                        st.session_state[note_key] = note
+                    # Shortlist toggle + note
+                    col_sl, col_note = st.columns([1, 3])
+                    with col_sl:
+                        pid = str(row['Product id'])
+                        is_shortlisted = pid in st.session_state.shortlist
+                        if st.button(
+                            "Remove from shortlist" if is_shortlisted else "Add to shortlist",
+                            key=f"sl_{pid}"
+                        ):
+                            if is_shortlisted:
+                                st.session_state.shortlist.discard(pid)
+                            else:
+                                st.session_state.shortlist.add(pid)
+                            st.rerun()
+                    with col_note:
+                        note_key = f"note_{pid}"
+                        note = st.text_input("Note", key=note_key, label_visibility="collapsed",
+                                             placeholder="Add a note...")
+                        if note:
+                            st.session_state[note_key] = note
+
+            # Per-category best pick
+            st.write("### Best Pick Per Category")
+            for cat in score_df['product_category'].unique():
+                cat_best = score_df[score_df['product_category'] == cat].nlargest(1, 'score')
+                if not cat_best.empty:
+                    r = cat_best.iloc[0]
+                    st.write(f"**{cat}:** {r['Product title']} — "
+                             f"${r['best_unit_price']:.2f}, "
+                             f"match {r['match_score']:.0%}, "
+                             f"score {r['score']:.3f} "
+                             f"({r['Supplier name']})")
 
             # Export recommendations
             if not top_products.empty:
@@ -731,9 +840,36 @@ def main():
 
             if selected_titles:
                 compare_df = filtered_df[filtered_df['Product title'].isin(selected_titles)]
-                cols = st.columns(len(compare_df))
+
+                # Radar chart comparison
+                if len(compare_df) >= 2:
+                    radar_cats = ['Price', 'Match', 'Reliability', 'Bulk Discount', 'Low MOQ']
+                    fig_radar = go.Figure()
+                    for _, row in compare_df.iterrows():
+                        # Compute normalized values for radar
+                        p_norm = 1 - normalize_minmax(compare_df['best_unit_price']).loc[row.name]
+                        m_norm = row['match_score']
+                        r_norm = normalize_minmax(compare_df['supplier_reliability']).loc[row.name]
+                        b_norm = row['bulk_discount']
+                        moq_norm = 1 - normalize_minmax(np.log1p(compare_df['moq_value'])).loc[row.name]
+                        values = [p_norm, m_norm, r_norm, b_norm, moq_norm]
+                        label = row['Product title'][:40]
+                        fig_radar.add_trace(go.Scatterpolar(
+                            r=values + [values[0]],
+                            theta=radar_cats + [radar_cats[0]],
+                            fill='toself', name=label, opacity=0.6
+                        ))
+                    fig_radar.update_layout(
+                        polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
+                        title='Product Comparison Radar',
+                        showlegend=True
+                    )
+                    st.plotly_chart(fig_radar, use_container_width=True)
+
+                # Side by side details
+                detail_cols = st.columns(min(len(compare_df), 4))
                 for i, (idx, row) in enumerate(compare_df.iterrows()):
-                    with cols[i]:
+                    with detail_cols[i % len(detail_cols)]:
                         st.markdown(f"**{row['Product title']}**")
                         img_val = row['Product image']
                         if img_val and not (isinstance(img_val, float) and pd.isna(img_val)):
@@ -748,11 +884,13 @@ def main():
                         st.write(f"**Transactions:** {row['Transactions']}")
                         st.write(f"**Match score:** {row['match_score']:.0%}")
                         st.write(f"**Reliability:** {row['supplier_reliability']:.2f}")
+                        if row['price_outlier']:
+                            tag = "LOW" if row['price_outlier'] == 'low' else "HIGH"
+                            st.error(f"Price outlier: {tag}")
 
                         if row['bulk_discount'] > 0:
                             st.write(f"**Bulk discount:** {row['bulk_discount']:.0%}")
 
-                        # Show unmatched requirements
                         not_matched = row.get('not_matched_list', [])
                         if not_matched:
                             st.warning(f"Unmet: {', '.join(not_matched)}")
@@ -760,11 +898,128 @@ def main():
                         if row.get('quantity_prices_list'):
                             with st.expander("Tiered pricing"):
                                 for tier in row['quantity_prices_list']:
-                                    st.write(f"- {tier.get('quantityMin')}-{tier.get('quantityMax')} {tier.get('unit')}: {tier.get('price')}")
+                                    st.write(f"- {tier.get('quantityMin')}-{tier.get('quantityMax')} "
+                                             f"{tier.get('unit')}: {tier.get('price')}")
 
                         if row.get('rationale_dict'):
                             with st.expander("Match rationale"):
                                 st.json(row['rationale_dict'])
+
+    # ---- Tab 7: Shortlist ----
+    with tab7:
+        st.subheader("Your Shortlisted Products")
+        if not st.session_state.shortlist:
+            st.info("No products shortlisted yet. Use the 'Add to shortlist' button in the Recommendations tab.")
+        else:
+            shortlist_df = df[df['Product id'].astype(str).isin(st.session_state.shortlist)]
+            if shortlist_df.empty:
+                st.warning("Shortlisted product IDs not found in current data.")
+            else:
+                for i, (idx, row) in enumerate(shortlist_df.iterrows()):
+                    pid = str(row['Product id'])
+                    with st.expander(f"{i+1}. {row['Product title']} — ${row['best_unit_price']:.2f} "
+                                     f"({row['Supplier name']})"):
+                        col_img, col_info = st.columns([1, 2])
+                        with col_img:
+                            img_val = row['Product image']
+                            if img_val and not (isinstance(img_val, float) and pd.isna(img_val)):
+                                st.image(img_val, width=150)
+                        with col_info:
+                            st.write(f"**Category:** {row['product_category']}")
+                            st.write(f"**Price:** {row['Price']}  |  **Best unit price:** ${row['best_unit_price']:.2f}")
+                            st.write(f"**MOQ:** {row['MOQ']}")
+                            st.write(f"**Country:** {row['Country']}  |  **City:** {row.get('City', 'N/A')}")
+                            st.write(f"**Match score:** {row['match_score']:.0%}")
+                            st.write(f"**Reliability:** {row['supplier_reliability']:.2f}")
+                            not_matched = row.get('not_matched_list', [])
+                            if not_matched:
+                                st.warning(f"Unmet: {', '.join(not_matched)}")
+                            note_val = st.session_state.get(f"note_{pid}", '')
+                            if note_val:
+                                st.info(f"Your note: {note_val}")
+                        if st.button("Remove from shortlist", key=f"sl_remove_{pid}"):
+                            st.session_state.shortlist.discard(pid)
+                            st.rerun()
+
+                # Export shortlist
+                export_cols = [
+                    'Product title', 'Supplier name', 'Price', 'best_unit_price',
+                    'MOQ', 'Country', 'City', 'Data source', 'match_score',
+                    'supplier_reliability', 'bulk_discount', 'product_category'
+                ]
+                export_cols = [c for c in export_cols if c in shortlist_df.columns]
+                csv_sl = shortlist_df[export_cols].to_csv(index=False).encode('utf-8')
+                st.download_button(
+                    "Download Shortlist as CSV",
+                    data=csv_sl,
+                    file_name='shortlist.csv',
+                    mime='text/csv'
+                )
+
+    # ---- Tab 8: Cost Calculator ----
+    with tab8:
+        st.subheader("Total Order Cost Calculator")
+        st.caption("Select a product and enter your desired quantity to see the total cost using tiered pricing.")
+
+        if filtered_df.empty:
+            st.warning("No data after filtering.")
+        else:
+            calc_product = st.selectbox(
+                "Select product",
+                filtered_df['Product title'].tolist(),
+                key="calc_product"
+            )
+            if calc_product:
+                prod_row = filtered_df[filtered_df['Product title'] == calc_product].iloc[0]
+
+                # Show tiered pricing if available
+                tiers = prod_row['quantity_prices_list']
+                if tiers:
+                    st.write("**Available pricing tiers:**")
+                    for tier in tiers:
+                        st.write(f"- {tier.get('quantityMin')}-{tier.get('quantityMax')} "
+                                 f"{tier.get('unit')}: {tier.get('price')}")
+                else:
+                    st.write(f"**Unit price:** ${prod_row['best_unit_price']:.2f}")
+
+                st.write(f"**MOQ:** {prod_row['MOQ']}")
+
+                order_qty = st.number_input(
+                    "Order quantity",
+                    min_value=1,
+                    value=max(1, int(prod_row['moq_value'])),
+                    step=1,
+                    key="calc_qty"
+                )
+
+                total_cost = compute_total_cost(prod_row, order_qty)
+                effective_unit = total_cost / order_qty if order_qty > 0 else 0
+
+                res1, res2 = st.columns(2)
+                with res1:
+                    st.metric("Total Cost", f"${total_cost:,.2f}")
+                with res2:
+                    st.metric("Effective Unit Price", f"${effective_unit:,.2f}")
+
+                if order_qty < prod_row['moq_value']:
+                    st.warning(f"Quantity is below MOQ ({prod_row['MOQ']}). "
+                               "Supplier may not accept this order.")
+
+                # Compare cost across suppliers for the same category
+                same_cat = filtered_df[
+                    filtered_df['product_category'] == prod_row['product_category']
+                ].copy()
+                if len(same_cat) > 1:
+                    same_cat['total_cost'] = same_cat.apply(
+                        lambda r: compute_total_cost(r, order_qty), axis=1
+                    )
+                    same_cat = same_cat.sort_values('total_cost')
+                    st.write(f"### Cost Comparison (qty: {order_qty}) — {prod_row['product_category']}")
+                    comparison_cols = ['Product title', 'Supplier name', 'total_cost',
+                                       'best_unit_price', 'MOQ', 'match_score']
+                    comparison_cols = [c for c in comparison_cols if c in same_cat.columns]
+                    st.dataframe(same_cat[comparison_cols].head(15), use_container_width=True)
+
 
 if __name__ == "__main__":
     main()
