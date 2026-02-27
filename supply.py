@@ -196,6 +196,24 @@ def compute_total_cost(row: pd.Series, quantity: float) -> float:
     return quantity * row['best_unit_price']
 
 
+def build_product_url(row: pd.Series) -> str:
+    """Construct a marketplace URL from Product id, Data source, and Product title."""
+    pid = str(row.get('Product id', ''))
+    source = str(row.get('Data source', '')).lower()
+    title = str(row.get('Product title', ''))
+    if not pid or pid == 'nan':
+        return ''
+    if 'aliexpress' in source:
+        return f"https://www.aliexpress.com/item/{pid}.html"
+    if '1688' in source:
+        return f"https://detail.1688.com/offer/{pid}.html"
+    if 'alibaba' in source:
+        # Alibaba requires a slug before _ID.html
+        slug = re.sub(r'[^a-zA-Z0-9]+', '-', title).strip('-')[:80]
+        return f"https://www.alibaba.com/product-detail/{slug}_{pid}.html"
+    return ''
+
+
 def detect_price_outliers(df: pd.DataFrame) -> pd.Series:
     """Flag products with prices outside 1.5x IQR per category. Returns 'low'/'high'/''."""
     results = pd.Series('', index=df.index)
@@ -291,6 +309,9 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     # Marketplace type (after Data source is filled)
     df['marketplace_type'] = df['Data source'].map(MARKETPLACE_MAP).fillna('Unknown')
+
+    # Product URL
+    df['product_url'] = df.apply(build_product_url, axis=1)
 
     # Fill missing supplier names
     df['Supplier name'] = df.apply(
@@ -497,7 +518,7 @@ def main():
             'Product title', 'Supplier name', 'Price', 'best_unit_price', 'MOQ',
             'Country', 'City', 'Data source', 'marketplace_type', 'Order count',
             'Transactions', 'match_score', 'all_matched', 'price_outlier',
-            'product_category'
+            'product_category', 'product_url'
         ]
         display_cols = [col for col in display_cols if col in filtered_df.columns]
         st.dataframe(filtered_df[display_cols], use_container_width=True)
@@ -748,6 +769,8 @@ def main():
                             st.image(img_val, width=150)
                     with col_info:
                         st.write(f"**Supplier:** {row['Supplier name']}")
+                        if row.get('product_url'):
+                            st.markdown(f"[View on {row['Data source']}]({row['product_url']})")
                         st.write(f"**Price:** {row['Price']}  |  **Best unit price:** ${row['best_unit_price']:.2f}")
                         st.write(f"**MOQ:** {row['MOQ']}")
                         st.write(f"**Country:** {row['Country']}  |  **City:** {row.get('City', 'N/A')}")
@@ -817,7 +840,7 @@ def main():
                     'Product title', 'Supplier name', 'Price', 'best_unit_price',
                     'MOQ', 'Country', 'City', 'Data source', 'marketplace_type',
                     'match_score', 'supplier_reliability', 'bulk_discount',
-                    'score', 'product_category'
+                    'score', 'product_category', 'product_url'
                 ]
                 export_cols = [c for c in export_cols if c in top_products.columns]
                 export_df = top_products[export_cols]
@@ -875,6 +898,8 @@ def main():
                         if img_val and not (isinstance(img_val, float) and pd.isna(img_val)):
                             st.image(img_val, width=150)
                         st.write(f"**Supplier:** {row['Supplier name']}")
+                        if row.get('product_url'):
+                            st.markdown(f"[View on {row['Data source']}]({row['product_url']})")
                         st.write(f"**Price:** {row['Price']}")
                         st.write(f"**Best unit price:** ${row['best_unit_price']:.2f}")
                         st.write(f"**MOQ:** {row['MOQ']}")
@@ -926,6 +951,8 @@ def main():
                                 st.image(img_val, width=150)
                         with col_info:
                             st.write(f"**Category:** {row['product_category']}")
+                            if row.get('product_url'):
+                                st.markdown(f"[View on {row['Data source']}]({row['product_url']})")
                             st.write(f"**Price:** {row['Price']}  |  **Best unit price:** ${row['best_unit_price']:.2f}")
                             st.write(f"**MOQ:** {row['MOQ']}")
                             st.write(f"**Country:** {row['Country']}  |  **City:** {row.get('City', 'N/A')}")
@@ -945,7 +972,8 @@ def main():
                 export_cols = [
                     'Product title', 'Supplier name', 'Price', 'best_unit_price',
                     'MOQ', 'Country', 'City', 'Data source', 'match_score',
-                    'supplier_reliability', 'bulk_discount', 'product_category'
+                    'supplier_reliability', 'bulk_discount', 'product_category',
+                    'product_url'
                 ]
                 export_cols = [c for c in export_cols if c in shortlist_df.columns]
                 csv_sl = shortlist_df[export_cols].to_csv(index=False).encode('utf-8')
