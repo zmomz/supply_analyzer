@@ -153,14 +153,19 @@ def compute_bulk_discount(quantity_prices_list: list) -> float:
 
 
 def get_best_unit_price(row: pd.Series) -> float:
-    """Return the lowest price available (deepest tier or price_min)."""
+    """Return the lowest price available (deepest tier or price_min).
+    Never returns NaN — falls back to 0.0.
+    """
     tiers = row['quantity_prices_list']
     if tiers:
         last_tier_price_str = tiers[-1].get('price', '')
         nums = re.findall(r'[\d.]+', str(last_tier_price_str).replace(',', ''))
         if nums:
             return float(nums[0])
-    return row['price_min']
+    price_min = row['price_min']
+    if pd.notna(price_min):
+        return float(price_min)
+    return 0.0
 
 
 def normalize_minmax(series: pd.Series) -> pd.Series:
@@ -236,7 +241,15 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         lambda x: x.replace('.csv', '').replace('-', ' ').replace('_', ' ')
     )
 
-    # Marketplace type
+    # Fill missing raw fields with explicit placeholders instead of NaN
+    df['Country'] = df['Country'].fillna('Unknown')
+    df['City'] = df['City'].fillna('Unknown') if 'City' in df.columns else 'Unknown'
+    df['Data source'] = df['Data source'].fillna('Unknown')
+    df['Product image'] = df['Product image'].fillna('')
+    df['Order count'] = df['Order count'].fillna('0')
+    df['Transactions'] = df['Transactions'].fillna('0')
+
+    # Marketplace type (after Data source is filled)
     df['marketplace_type'] = df['Data source'].map(MARKETPLACE_MAP).fillna('Unknown')
 
     # Fill missing supplier names
@@ -245,6 +258,15 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         else f"Unknown ({r['Data source']})",
         axis=1
     )
+
+    # Fill computed numeric NaN with category medians, then 0 as last resort
+    for col in ['price_min', 'price_max', 'best_unit_price']:
+        medians = df.groupby('product_category')[col].transform('median')
+        df[col] = df[col].fillna(medians).fillna(0.0)
+
+    for col in ['moq_value']:
+        medians = df.groupby('product_category')[col].transform('median')
+        df[col] = df[col].fillna(medians).fillna(1.0)
 
     # Supplier reliability (computed per supplier, merged back)
     max_orders = max(df['order_count_num'].max(), 1)
@@ -303,27 +325,27 @@ def main():
     # Sidebar filters
     # --------------------------
     # Price filter
-    min_price_global = df['price_min'].min()
-    max_price_global = df['price_max'].max()
-    if not np.isnan(min_price_global) and not np.isnan(max_price_global):
+    min_price_global = float(df['price_min'].min())
+    max_price_global = float(df['price_max'].max())
+    if min_price_global < max_price_global:
         price_range = st.sidebar.slider(
             "Price range ($)",
-            float(min_price_global),
-            float(max_price_global),
-            (float(min_price_global), float(max_price_global))
+            min_price_global,
+            max_price_global,
+            (min_price_global, max_price_global)
         )
     else:
         price_range = None
 
     # MOQ filter
-    min_moq = df['moq_value'].min()
-    max_moq = df['moq_value'].max()
-    if not np.isnan(min_moq) and not np.isnan(max_moq):
+    min_moq = float(df['moq_value'].min())
+    max_moq = float(df['moq_value'].max())
+    if min_moq < max_moq:
         moq_range = st.sidebar.slider(
             "MOQ range",
-            float(min_moq),
-            float(max_moq),
-            (float(min_moq), float(max_moq))
+            min_moq,
+            max_moq,
+            (min_moq, max_moq)
         )
     else:
         moq_range = None
@@ -352,22 +374,30 @@ def main():
     match_options = ['All', 'Fully matched', 'Partially matched']
     match_filter = st.sidebar.selectbox("Match status", match_options)
 
-    # Apply filters
+    # Apply filters (keep rows with missing data — never silently drop them)
     filtered_df = df.copy()
     if price_range:
-        filtered_df = filtered_df[
+        has_price = filtered_df['price_min'].notna() & filtered_df['price_max'].notna()
+        in_range = (
             (filtered_df['price_min'] >= price_range[0]) &
             (filtered_df['price_max'] <= price_range[1])
-        ]
+        )
+        filtered_df = filtered_df[in_range | ~has_price]
     if moq_range:
-        filtered_df = filtered_df[
+        has_moq = filtered_df['moq_value'].notna()
+        in_range = (
             (filtered_df['moq_value'] >= moq_range[0]) &
             (filtered_df['moq_value'] <= moq_range[1])
-        ]
+        )
+        filtered_df = filtered_df[in_range | ~has_moq]
     if selected_countries:
-        filtered_df = filtered_df[filtered_df['Country'].isin(selected_countries)]
+        filtered_df = filtered_df[
+            filtered_df['Country'].isin(selected_countries) | filtered_df['Country'].isna()
+        ]
     if selected_cities:
-        filtered_df = filtered_df[filtered_df['City'].isin(selected_cities)]
+        filtered_df = filtered_df[
+            filtered_df['City'].isin(selected_cities) | filtered_df['City'].isna()
+        ]
     if selected_suppliers:
         filtered_df = filtered_df[filtered_df['Supplier name'].isin(selected_suppliers)]
     if selected_marketplaces:
@@ -632,11 +662,11 @@ def main():
                     col_img, col_info = st.columns([1, 2])
                     with col_img:
                         img_val = row['Product image']
-                        if not (isinstance(img_val, float) and pd.isna(img_val)):
+                        if img_val and not (isinstance(img_val, float) and pd.isna(img_val)):
                             st.image(img_val, width=150)
                     with col_info:
                         st.write(f"**Supplier:** {row['Supplier name']}")
-                        st.write(f"**Price:** {row['Price']}  |  **Best unit price:** ${row['best_unit_price']:.2f}" if not np.isnan(row['best_unit_price']) else f"**Price:** {row['Price']}")
+                        st.write(f"**Price:** {row['Price']}  |  **Best unit price:** ${row['best_unit_price']:.2f}")
                         st.write(f"**MOQ:** {row['MOQ']}")
                         st.write(f"**Country:** {row['Country']}  |  **City:** {row.get('City', 'N/A')}")
                         st.write(f"**Marketplace:** {row['marketplace_type']}")
@@ -706,12 +736,11 @@ def main():
                     with cols[i]:
                         st.markdown(f"**{row['Product title']}**")
                         img_val = row['Product image']
-                        if not (isinstance(img_val, float) and pd.isna(img_val)):
+                        if img_val and not (isinstance(img_val, float) and pd.isna(img_val)):
                             st.image(img_val, width=150)
                         st.write(f"**Supplier:** {row['Supplier name']}")
                         st.write(f"**Price:** {row['Price']}")
-                        if not np.isnan(row['best_unit_price']):
-                            st.write(f"**Best unit price:** ${row['best_unit_price']:.2f}")
+                        st.write(f"**Best unit price:** ${row['best_unit_price']:.2f}")
                         st.write(f"**MOQ:** {row['MOQ']}")
                         st.write(f"**Country:** {row['Country']}  |  **City:** {row.get('City', 'N/A')}")
                         st.write(f"**Marketplace:** {row['marketplace_type']}")
